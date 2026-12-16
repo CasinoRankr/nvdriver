@@ -54,7 +54,7 @@ stage_ad102_firmware() (
   fi
   if [[ -n "$kcfg" ]]; then
     [[ "$kcfg" == *"CONFIG_FW_LOADER_COMPRESS_ZSTD=y"* ]] || fw_zst=0
-    [[ "$kcfg" == *"CONFIG_FW_LOADER_COMPRESS_XZ=y"* ]] || fw_xz=0
+    [[ "$kcfg" == *"CONFIG_FW_LOADER_COMPRESS_XZ=y"* || ( "$kcfg" == *"CONFIG_FW_LOADER_COMPRESS=y"* && "$kcfg" != *"CONFIG_FW_LOADER_COMPRESS_XZ"* ) ]] || fw_xz=0
   fi
   firmware_present() {
     local part=$1 root dir
