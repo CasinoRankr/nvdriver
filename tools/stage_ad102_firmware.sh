@@ -17,8 +17,10 @@ stage_ad102_firmware() (
     case "$arg" in
       pci[-_]target=*) target=$(strip_quotes "${arg#*=}") ;;
       runtime[-_]engines=*) runtime=$(strip_quotes "${arg#*=}") ;;
+      runtime[-_]engines) runtime=1 ;;
       bringup=*) bringup=$(strip_quotes "${arg#*=}") ;;
       ga10x[-_]gsp=*) native=$(strip_quotes "${arg#*=}") ;;
+      ga10x[-_]gsp) native=1 ;;
     esac
   done
   case "${native,,}" in 0|n|no|false|off) return 0 ;; esac
@@ -44,6 +46,16 @@ stage_ad102_firmware() (
   if [[ -z "$custom_fw_path" && -r /sys/module/firmware_class/parameters/path ]]; then
     custom_fw_path=$(< /sys/module/firmware_class/parameters/path)
   fi
+  local fw_zst=1 fw_xz=1 kcfg=""
+  if [[ -r "/boot/config-$release" ]]; then
+    kcfg=$(< "/boot/config-$release")
+  elif [[ "$release" == "$(uname -r)" && -r /proc/config.gz ]] && command -v gzip >/dev/null 2>&1; then
+    kcfg=$(gzip -dc /proc/config.gz 2>/dev/null || true)
+  fi
+  if [[ -n "$kcfg" ]]; then
+    [[ "$kcfg" == *"CONFIG_FW_LOADER_COMPRESS_ZSTD=y"* ]] || fw_zst=0
+    [[ "$kcfg" == *"CONFIG_FW_LOADER_COMPRESS_XZ=y"* ]] || fw_xz=0
+  fi
   firmware_present() {
     local part=$1 root dir
     local -a dirs=(nvidia/ad102/gsp)
@@ -53,7 +65,9 @@ stage_ad102_firmware() (
     [[ "$part" != scrubber-580.bin ]] || dirs+=(nvidia/ad102/sec2)
     for root in "${roots[@]}"; do
       for dir in "${dirs[@]}"; do
-        [[ -f "$root/$dir/$part" || -f "$root/$dir/$part.zst" || -f "$root/$dir/$part.xz" ]] && return 0
+        [[ -f "$root/$dir/$part" ]] && return 0
+        (( fw_zst )) && [[ -f "$root/$dir/$part.zst" ]] && return 0
+        (( fw_xz )) && [[ -f "$root/$dir/$part.xz" ]] && return 0
       done
     done
     return 1
