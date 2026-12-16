@@ -26,7 +26,8 @@ mod timeout_runtime;
 use core::{
     ffi::c_void,
     mem::MaybeUninit,
-    sync::atomic::{AtomicU32, Ordering},
+    ptr,
+    sync::atomic::{AtomicPtr, AtomicU32, Ordering},
 };
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::thread_timeout::{Database, Node, Services};
@@ -39,6 +40,8 @@ static LOCK: Mutex<()> = Mutex::new(());
 unsafe extern "C" {
     fn fixture_pci_create() -> *mut c_void;
     fn fixture_pci_close(p: *mut c_void) -> i32;
+    fn fixture_set_dma_pending(pending: bool);
+    fn fixture_live_dma() -> u32;
     fn fixture_pci_remove(p: *mut c_void);
     fn fixture_module_pins() -> u32;
     fn fixture_fault_cpu_live() -> u32;
@@ -58,6 +61,14 @@ unsafe extern "C" {
 struct Counts {
     destroyed: AtomicU32,
     retries: AtomicU32,
+    pending_retry: AtomicPtr<gpu::KernelGpu>,
+}
+impl Counts {
+    fn take_retry(&self) -> *mut gpu::KernelGpu {
+        let gpu = self.pending_retry.swap(ptr::null_mut(), Ordering::AcqRel);
+        assert!(!gpu.is_null());
+        gpu
+    }
 }
 struct Owner {
     gpu: *mut MaybeUninit<gpu::KernelGpu>,
@@ -76,9 +87,11 @@ unsafe extern "C" fn destroy(p: *mut c_void) {
 }
 unsafe extern "C" fn retry(p: *mut c_void) {
     unsafe {
-        (&(*p.cast::<Owner>()).counts)
-            .retries
-            .fetch_add(1, Ordering::AcqRel);
+        let o = &*p.cast::<Owner>();
+        o.counts
+            .pending_retry
+            .store(o.gpu.cast(), Ordering::Release);
+        o.counts.retries.fetch_add(1, Ordering::AcqRel);
     }
 }
 unsafe extern "C" fn lock(p: *mut c_void) -> i32 {
@@ -94,6 +107,7 @@ unsafe fn make() -> (*mut gpu::KernelGpu, *mut c_void, Arc<Counts>) {
         let counts = Arc::new(Counts {
             destroyed: AtomicU32::new(0),
             retries: AtomicU32::new(0),
+            pending_retry: AtomicPtr::new(ptr::null_mut()),
         });
         let owner = Box::into_raw(Box::new(Owner {
             gpu: raw,
@@ -315,7 +329,7 @@ fn cleanup_retries_after_children_and_dma_have_already_closed() {
                 if occupied != 0 {
                     assert_eq!(software_manager::shutdown(), Err(-16));
                 }
-                gpu::nv_rs_gpu_retry_cleanup(raw);
+                gpu::nv_rs_gpu_retry_cleanup(counts.take_retry());
             }
             assert_eq!(counts.destroyed.load(Ordering::Acquire), 1);
         }
@@ -346,7 +360,7 @@ fn partial_constructor_keeps_instance_through_repeated_close_failure_and_other_d
         drop(la);
         assert_eq!(ca.retries.load(Ordering::Acquire), 1);
         fixture_cpu_free_at(1);
-        gpu::nv_rs_gpu_retry_cleanup(a);
+        gpu::nv_rs_gpu_retry_cleanup(ca.take_retry());
         assert_eq!(ca.retries.load(Ordering::Acquire), 2);
         assert_eq!(
             software_manager::with(|m| Ok(m.instances.pending_count())).unwrap(),
@@ -370,7 +384,7 @@ fn partial_constructor_keeps_instance_through_repeated_close_failure_and_other_d
         remove(b, pb);
         drop(lb);
         assert_eq!(cb.destroyed.load(Ordering::Acquire), 1);
-        gpu::nv_rs_gpu_retry_cleanup(a);
+        gpu::nv_rs_gpu_retry_cleanup(ca.take_retry());
         assert_eq!(ca.destroyed.load(Ordering::Acquire), 1);
     }
     teardown();
@@ -393,8 +407,40 @@ fn dma_close_failure_keeps_instance_after_all_cpu_children_closed() {
             software_manager::with(|m| Ok(m.instances.live_count())).unwrap(),
             1
         );
-        gpu::nv_rs_gpu_retry_cleanup(raw);
+        gpu::nv_rs_gpu_retry_cleanup(counts.take_retry());
         assert_eq!(counts.destroyed.load(Ordering::Acquire), 1);
+    }
+    teardown();
+}
+
+#[test]
+fn devinit_dma_survives_removal_until_transfers_are_drained() {
+    use nv_rs_core::dma::Backend;
+
+    let _lock = LOCK.lock().unwrap();
+    setup();
+    unsafe {
+        let (raw, pci, counts) = make();
+        let lease = gpu::GpuLease::acquire_pinned(raw).unwrap();
+        let mut guard = lease.lock_register_io().unwrap();
+        let mut dma = dma::LinuxDma::from_owned_pci(pci, 32).unwrap();
+        let backing = dma.allocate(4096, 4096).unwrap();
+        dma.map(&backing).unwrap();
+        guard.retain_devinit_dma(dma);
+        drop(guard);
+        fixture_set_dma_pending(true);
+        remove(raw, pci);
+        drop(lease);
+        assert_eq!(counts.retries.load(Ordering::Acquire), 1);
+        assert_eq!(counts.destroyed.load(Ordering::Acquire), 0);
+        assert_eq!(fixture_live_dma(), 1);
+        gpu::nv_rs_gpu_retry_cleanup(counts.take_retry());
+        assert_eq!(counts.destroyed.load(Ordering::Acquire), 0);
+        assert_eq!(fixture_live_dma(), 1);
+        fixture_set_dma_pending(false);
+        gpu::nv_rs_gpu_retry_cleanup(counts.take_retry());
+        assert_eq!(counts.destroyed.load(Ordering::Acquire), 1);
+        assert_eq!(fixture_live_dma(), 0);
     }
     teardown();
 }

@@ -4,13 +4,21 @@ stage_ad102_firmware() (
   local pci=$1 sources=$2 firmware=$3 params=$4
   local target='*' native=1 runtime=1 bringup=0 arg dev id ada=0
   local -a args
+  strip_quotes() {
+    local v=$1
+    if [[ ( $v == \"*\" && ${#v} -ge 2 ) || ( $v == \'*\' && ${#v} -ge 2 ) ]]; then
+      v=${v:1:${#v}-2}
+    fi
+    printf '%s' "$v"
+  }
   read -r -a args <<< "${params//$'\n'/ }"
   for arg in "${args[@]}"; do
+    arg=$(strip_quotes "$arg")
     case "$arg" in
-      pci[-_]target=*) target=${arg#*=} ;;
-      runtime[-_]engines=*) runtime=${arg#*=} ;;
-      bringup=*) bringup=${arg#*=} ;;
-      ga10x[-_]gsp=*) native=${arg#*=} ;;
+      pci[-_]target=*) target=$(strip_quotes "${arg#*=}") ;;
+      runtime[-_]engines=*) runtime=$(strip_quotes "${arg#*=}") ;;
+      bringup=*) bringup=$(strip_quotes "${arg#*=}") ;;
+      ga10x[-_]gsp=*) native=$(strip_quotes "${arg#*=}") ;;
     esac
   done
   case "${native,,}" in 0|n|no|false|off) return 0 ;; esac
@@ -32,11 +40,18 @@ stage_ad102_firmware() (
   local -a missing=() candidates=()
   # request_firmware searches updates and release-specific directories first.
   # The driver also accepts the scrubber under the older sec2 directory.
+  local custom_fw_path=${FIRMWARE_CLASS_PATH:-}
+  if [[ -z "$custom_fw_path" && -r /sys/module/firmware_class/parameters/path ]]; then
+    custom_fw_path=$(< /sys/module/firmware_class/parameters/path)
+  fi
   firmware_present() {
     local part=$1 root dir
     local -a dirs=(nvidia/ad102/gsp)
+    local -a roots=()
+    [[ -n "$custom_fw_path" ]] && roots+=("$custom_fw_path")
+    roots+=("$firmware/updates/$release" "$firmware/updates" "$firmware/$release" "$firmware")
     [[ "$part" != scrubber-580.bin ]] || dirs+=(nvidia/ad102/sec2)
-    for root in "$firmware/updates/$release" "$firmware/updates" "$firmware/$release" "$firmware"; do
+    for root in "${roots[@]}"; do
       for dir in "${dirs[@]}"; do
         [[ -f "$root/$dir/$part" || -f "$root/$dir/$part.zst" || -f "$root/$dir/$part.xz" ]] && return 0
       done
@@ -58,11 +73,23 @@ stage_ad102_firmware() (
   trap 'rm -rf -- "$stage"; if [[ -n "$publish" ]]; then sudo rm -rf -- "$publish"; fi' EXIT
   out=$stage
   if (( EUID == 0 )); then
-    # A root-run installer may live under /root. Give only the parser inputs
-    # and its output directory to an unprivileged process.
-    reader=(setpriv --reuid=nobody --regid="$(id -g nobody)" --clear-groups --no-new-privs)
+    # A root-run installer may live under /root. Isolate the parser and its output
+    # directory under an unused dynamic UID (not shared `nobody`) so no other local
+    # process can tamper with extracted firmware before publication.
+    local priv_id="" cand
+    for cand in $(seq 61184 65519); do
+      if ! getent passwd "$cand" >/dev/null 2>&1 && ! getent group "$cand" >/dev/null 2>&1; then
+        priv_id=$cand
+        break
+      fi
+    done
+    if [[ -z "$priv_id" ]]; then
+      echo 'ERROR: no unused dynamic UID/GID available for isolated Ada firmware extraction.' >&2
+      return 1
+    fi
+    reader=(setpriv --reuid="$priv_id" --regid="$priv_id" --clear-groups --no-new-privs)
     out=$stage/out
-    install -d -m 0700 -o nobody "$out"
+    install -d -m 0700 -o "$priv_id" -g "$priv_id" "$out"
     install -m 0444 "$extractor" "$stage/extract.py"
     extractor=$stage/extract.py
     chmod 0711 "$stage"
@@ -72,7 +99,7 @@ stage_ad102_firmware() (
     input=$obj
     if (( EUID == 0 )); then
       input=$stage/nv-kernel.o_binary
-      install -m 0400 -o nobody "$obj" "$input"
+      install -m 0400 -o "$priv_id" -g "$priv_id" "$obj" "$input"
     fi
     if "${reader[@]}" python3 -I "$extractor" --chip ad102 --rm-object "$input" --out-dir "$out"; then
       # Publish complete files with a no-replace link on the destination filesystem.
